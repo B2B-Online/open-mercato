@@ -1,6 +1,7 @@
 import { createQueue } from '@open-mercato/queue'
 import type { Queue } from '@open-mercato/queue'
-import { getRedisUrl } from '@open-mercato/shared/lib/redis/connection'
+import { matchEventPattern } from '@open-mercato/shared/lib/events/patterns'
+import { getRedisUrlOrThrow } from '@open-mercato/shared/lib/redis/connection'
 import { isBroadcastEvent } from '@open-mercato/shared/modules/events'
 export { registerCrossProcessEventListener } from './bridge'
 import { publishCrossProcessEvent } from './bridge'
@@ -42,42 +43,11 @@ export function registerGlobalEventTap(handler: GlobalEventTap): () => void {
   }
 }
 
-/**
- * Match an event name against a pattern.
- *
- * Supports:
- * - Exact match: `customers.people.created`
- * - Wildcard `*` matches single segment: `customers.*` matches `customers.people` but not `customers.people.created`
- * - Global wildcard: `*` alone matches all events
- *
- * @param eventName - The actual event name
- * @param pattern - The pattern to match against
- * @returns True if the event matches the pattern
- */
-function matchEventPattern(eventName: string, pattern: string): boolean {
-  // Global wildcard matches all events
-  if (pattern === '*') return true
-
-  // Exact match
-  if (pattern === eventName) return true
-
-  // No wildcards in pattern means we need exact match, which already failed
-  if (!pattern.includes('*')) return false
-
-  // Convert pattern to regex:
-  // - Escape regex special chars (except *)
-  // - Replace * with [^.]+ (match one or more non-dot chars)
-  const regexPattern = pattern
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*/g, '[^.]+')
-  const regex = new RegExp(`^${regexPattern}$`)
-  return regex.test(eventName)
-}
-
 /** Job data structure for queued events */
 type EventJobData = {
   event: string
   payload: EventPayload
+  options?: EmitOptions
 }
 
 /**
@@ -126,13 +96,11 @@ export function createEventBus(opts: CreateBusOptions): EventBus {
    */
   function getQueue(): Queue<EventJobData> {
     if (!queue) {
-      if (queueStrategy === 'async') {
-        queue = createQueue<EventJobData>(EVENTS_QUEUE_NAME, 'async', {
-          connection: { url: getRedisUrl('QUEUE') }
-        })
-      } else {
-        queue = createQueue<EventJobData>(EVENTS_QUEUE_NAME, 'local')
-      }
+      queue = queueStrategy === 'async'
+        ? createQueue<EventJobData>(EVENTS_QUEUE_NAME, 'async', {
+            connection: { url: getRedisUrlOrThrow('QUEUE') },
+          })
+        : createQueue<EventJobData>(EVENTS_QUEUE_NAME, 'local')
     }
     return queue
   }
@@ -141,7 +109,7 @@ export function createEventBus(opts: CreateBusOptions): EventBus {
    * Delivers an event to all registered in-memory handlers.
    * Supports wildcard pattern matching for event patterns.
    */
-  async function deliver(event: string, payload: EventPayload): Promise<void> {
+  async function deliver(event: string, payload: EventPayload, options?: EmitOptions): Promise<void> {
     // Check all registered patterns (including wildcards)
     for (const [pattern, handlers] of listeners) {
       if (!matchEventPattern(event, pattern)) continue
@@ -153,6 +121,8 @@ export function createEventBus(opts: CreateBusOptions): EventBus {
           await Promise.resolve(handler(payload, {
             resolve: opts.resolve,
             eventName: event,
+            tenantId: options?.tenantId ?? null,
+            organizationId: options?.organizationId ?? null,
           }))
         } catch (error) {
           console.error(`[events] Handler error for "${event}" (pattern: "${pattern}"):`, error)
@@ -200,7 +170,7 @@ export function createEventBus(opts: CreateBusOptions): EventBus {
     }
 
     // Always deliver to in-memory handlers first
-    await deliver(event, payload)
+    await deliver(event, payload, options)
 
     if (isBroadcastEvent(event) && hasTenantScope(payload)) {
       try {
@@ -213,7 +183,7 @@ export function createEventBus(opts: CreateBusOptions): EventBus {
     // If persistent, also enqueue for async processing
     if (options?.persistent) {
       const q = getQueue()
-      await q.enqueue({ event, payload })
+      await q.enqueue({ event, payload, options })
     }
   }
 

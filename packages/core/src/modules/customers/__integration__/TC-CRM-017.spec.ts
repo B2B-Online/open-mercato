@@ -17,19 +17,32 @@ test.describe('TC-CRM-017: Company Delete And Undo', () => {
       companyId = await createCompanyFixture(request, token, companyName);
 
       await login(page, 'admin');
-      await page.goto('/backend/customers/companies');
-      await page.getByRole('textbox', { name: 'Search companies' }).fill(companyName);
-      await page.getByRole('link', { name: companyName, exact: true }).click();
+      await page.goto(`/backend/customers/companies-v2/${companyId}`, { waitUntil: 'domcontentloaded' });
 
-      await page.getByRole('button', { name: 'Delete company' }).click();
-      await page.getByRole('button', { name: 'Confirm' }).click();
+      await page.getByRole('button', { name: /^Delete(?: company)?$/ }).first().click();
+      const confirmDialog = page.getByRole('alertdialog', { name: /delete company\??/i });
+      await expect(confirmDialog).toBeVisible({ timeout: 10_000 });
+      await confirmDialog.getByRole('button', { name: /^Delete(?: company)?$|^Confirm$/i }).click();
 
       await expect(page).toHaveURL(/\/backend\/customers\/companies$/);
-      await expect(page.getByRole('button', { name: /^Undo(?: last action)?$/ })).toBeVisible();
-      await page.getByRole('button', { name: /^Undo(?: last action)?$/ }).click();
+      const undoButton = page.getByRole('button', { name: /^Undo(?: last action)?$/ });
+      await expect(undoButton).toBeVisible();
+      const undoResponsePromise = page.waitForResponse((response) => {
+        return response.url().includes('/api/audit_logs/audit-logs/actions/undo') && response.request().method() === 'POST';
+      });
+      const undoNavigationPromise = page.waitForNavigation({ waitUntil: 'domcontentloaded' });
+      await undoButton.click();
+      const [undoResponse] = await Promise.all([undoResponsePromise, undoNavigationPromise]);
+      expect(undoResponse.ok()).toBeTruthy();
 
-      await page.getByRole('textbox', { name: 'Search companies' }).fill(companyName);
-      await expect(page.getByRole('link', { name: companyName, exact: true })).toBeVisible();
+      await expect(page).toHaveURL(/\/backend\/customers\/companies$/);
+      const restoredCompanyLink = page.getByRole('link', { name: companyName, exact: true }).first();
+      await expect(restoredCompanyLink).toBeVisible();
+      await Promise.all([
+        page.waitForURL(new RegExp(`/backend/customers/companies-v2/${companyId}$`), { waitUntil: 'domcontentloaded' }),
+        restoredCompanyLink.click(),
+      ]);
+      await expect(page.getByText(companyName, { exact: true }).first()).toBeVisible();
     } finally {
       await deleteEntityIfExists(request, token, '/api/customers/companies', companyId);
     }

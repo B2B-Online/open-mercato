@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
-import { login } from '@open-mercato/core/modules/core/__integration__/helpers/auth'
-import { getAuthToken, apiRequest } from '@open-mercato/core/modules/core/__integration__/helpers/api'
+import { login } from '@open-mercato/core/helpers/integration/auth'
+import { getAuthToken, apiRequest } from '@open-mercato/core/helpers/integration/api'
 
 /**
  * TC-UMES-020: Payment Gateway demo page renders and mock flow works
@@ -28,7 +28,7 @@ test.describe('TC-UMES-020: Payment Gateway demo page', () => {
     // Capture the payment
     await page.getByRole('button', { name: /Capture/i }).click()
     await expect(page.getByText('capture successful')).toBeVisible({ timeout: 10_000 })
-    await expect(page.getByText('Captured', { exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: /Refund/i })).toBeEnabled()
 
     // Refund the payment
     await page.getByRole('button', { name: /Refund/i }).click()

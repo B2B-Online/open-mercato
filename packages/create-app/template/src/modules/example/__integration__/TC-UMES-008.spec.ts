@@ -6,9 +6,10 @@
  * - Reactive notification handlers dispatching without opening notification panel
  */
 import { test, expect } from '@playwright/test'
-import { login } from '@open-mercato/core/modules/core/__integration__/helpers/auth'
-import { getAuthToken, apiRequest } from '@open-mercato/core/modules/core/__integration__/helpers/api'
-import { createPersonFixture, deleteEntityIfExists } from '@open-mercato/core/modules/core/__integration__/helpers/crmFixtures'
+import { login } from '@open-mercato/core/helpers/integration/auth'
+import { getAuthToken, apiRequest } from '@open-mercato/core/helpers/integration/api'
+import { createPersonFixture, deleteEntityIfExists } from '@open-mercato/core/helpers/integration/crmFixtures'
+import { fillControlledInput } from '@open-mercato/core/helpers/integration/ui'
 
 test.describe('TC-UMES-008: SPEC-042 + SPEC-043', () => {
   let adminToken = ''
@@ -38,7 +39,8 @@ test.describe('TC-UMES-008: SPEC-042 + SPEC-043', () => {
       await page.waitForLoadState('domcontentloaded')
 
       const idsInput = page.getByTestId('phase-next-ids-input')
-      await idsInput.fill(`${personIdA},${personIdB}`)
+      const idsValue = `${personIdA},${personIdB}`
+      await fillControlledInput(idsInput, idsValue)
       await page.getByTestId('phase-next-run-probe').click()
 
       await expect(page.getByTestId('phase-next-probe-status')).toContainText('probeStatus=ok', { timeout: 15_000 })

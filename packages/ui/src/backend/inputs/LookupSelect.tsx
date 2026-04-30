@@ -68,8 +68,10 @@ export function LookupSelect({
   const [loading, setLoading] = React.useState(false)
   const [hasTyped, setHasTyped] = React.useState(defaultOpen)
   const [error, setError] = React.useState<string | null>(null)
+  const [fetchKey, setFetchKey] = React.useState(0)
   const fetchItemsRef = React.useRef(fetchItems ?? fetchOptions)
   const setQueryRef = React.useRef(setQuery)
+  const optionsWasArrayRef = React.useRef(Array.isArray(options))
 
   React.useEffect(() => {
     fetchItemsRef.current = fetchItems ?? fetchOptions
@@ -77,7 +79,11 @@ export function LookupSelect({
 
   React.useEffect(() => {
     if (Array.isArray(options)) {
+      optionsWasArrayRef.current = true
       setItems(options)
+    } else if (optionsWasArrayRef.current) {
+      optionsWasArrayRef.current = false
+      setFetchKey((k) => k + 1)
     }
   }, [options])
 
@@ -127,7 +133,7 @@ export function LookupSelect({
       cancelled = true
       if (timer) clearTimeout(timer)
     }
-  }, [query, shouldSearch])
+  }, [query, shouldSearch, fetchKey])
 
   return (
     <div className="space-y-3">
@@ -161,24 +167,24 @@ export function LookupSelect({
           <div className="space-y-2 max-h-80 overflow-y-auto">
             {items.map((item) => {
               const isSelected = value === item.id
-              const handleSelect = () => {
-                if (item.disabled && !isSelected) return
-                onChange(item.id)
-              }
               return (
                 <div
                   key={item.id}
                   className={cn(
-                    'flex gap-3 rounded border bg-card p-3 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background',
+                    'flex gap-3 rounded border bg-card p-3 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background',
                     isSelected ? 'border-primary/70 bg-primary/5' : 'hover:border-primary/50'
                   )}
                   role="button"
                   tabIndex={item.disabled ? -1 : 0}
-                  onClick={handleSelect}
+                  onClick={() => {
+                    if (item.disabled && !isSelected) return
+                    onChange(item.id)
+                  }}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter' || event.key === ' ') {
                       event.preventDefault()
-                      handleSelect()
+                      if (item.disabled && !isSelected) return
+                      onChange(item.id)
                     }
                   }}
                   aria-pressed={isSelected}
@@ -209,7 +215,8 @@ export function LookupSelect({
                         className="shrink-0"
                         onClick={(event) => {
                           event.stopPropagation()
-                          handleSelect()
+                          if (item.disabled && !isSelected) return
+                          onChange(item.id)
                         }}
                         disabled={item.disabled && !isSelected}
                       >

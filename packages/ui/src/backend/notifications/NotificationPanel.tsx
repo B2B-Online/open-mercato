@@ -97,6 +97,15 @@ export function NotificationPanel({
   }
 
   React.useEffect(() => {
+    if (!open) return
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = prevOverflow
+    }
+  }, [open])
+
+  React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && open) {
         onOpenChange(false)
@@ -111,13 +120,13 @@ export function NotificationPanel({
   return (
     <>
       <div
-        className="fixed inset-0 z-40 bg-black/20"
+        className="fixed inset-0 z-overlay bg-black/20"
         onClick={() => onOpenChange(false)}
         aria-hidden="true"
       />
 
       <div
-        className="fixed right-0 top-0 z-50 h-full w-full max-w-md border-l bg-background shadow-lg"
+        className="fixed right-0 top-0 z-modal h-full w-full max-w-md border-l bg-background shadow-lg"
         role="dialog"
         aria-modal="true"
         aria-label={t('notifications.title', 'Notifications')}
@@ -128,7 +137,7 @@ export function NotificationPanel({
               <Bell className="h-5 w-5" />
               <h2 className="font-semibold">{t('notifications.title', 'Notifications')}</h2>
               {unreadCount > 0 && (
-                <span className="rounded-full bg-orange-500 px-2 py-0.5 text-xs text-white dark:bg-destructive dark:text-destructive-foreground">
+                <span className="rounded-full bg-destructive px-2 py-0.5 text-xs text-destructive-foreground">
                   {unreadCount}
                 </span>
               )}
@@ -174,7 +183,7 @@ export function NotificationPanel({
           </Tabs>
 
           {dismissUndo && onUndoDismiss && (
-            <div className="border-b bg-muted/40 px-4 py-2 text-sm">
+            <div className="border-b bg-muted/50 px-4 py-2 text-sm">
               <div className="flex items-center justify-between gap-3">
                 <span>
                   {t('notifications.toast.dismissed', 'Notification dismissed')}
@@ -187,7 +196,7 @@ export function NotificationPanel({
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto">
+          <div className="flex-1 overflow-y-auto overscroll-contain">
             {filteredNotifications.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-12 text-muted-foreground">
                 <Bell className="mb-2 h-8 w-8 opacity-50" />

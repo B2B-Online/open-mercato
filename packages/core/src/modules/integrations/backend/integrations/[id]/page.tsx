@@ -21,7 +21,12 @@ import { flash } from '@open-mercato/ui/backend/FlashMessages'
 import { createCrudFormError } from '@open-mercato/ui/backend/utils/serverErrors'
 import { useT } from '@open-mercato/shared/lib/i18n/context'
 import { cn } from '@open-mercato/shared/lib/utils'
-import { LEGACY_INTEGRATION_DETAIL_TABS_SPOT_ID, type CredentialFieldType, type IntegrationCredentialField } from '@open-mercato/shared/modules/integrations/types'
+import {
+  LEGACY_INTEGRATION_DETAIL_TABS_SPOT_ID,
+  type CredentialFieldType,
+  type IntegrationCredentialField,
+  type IntegrationDetailBuiltInTab,
+} from '@open-mercato/shared/modules/integrations/types'
 import { LoadingMessage, ErrorMessage } from '@open-mercato/ui/backend/detail'
 import { Activity, AlertTriangle, Bell, Calendar, CheckCircle2, ChevronDown, ChevronRight, CreditCard, FileText, HardDrive, Key, MessageSquare, RefreshCw, Settings, Truck, Webhook, XCircle, Zap } from 'lucide-react'
 import { IntegrationScheduleTab } from '../../../../data_sync/components/IntegrationScheduleTab'
@@ -51,6 +56,14 @@ type ApiVersion = {
   migrationGuide?: string
 }
 
+type IntegrationLogAnalytics = {
+  lastActivityAt: string | null
+  totalCount: number
+  errorCount: number
+  errorRate: number
+  dailyCounts: number[]
+}
+
 type IntegrationDetail = {
   integration: {
     id: string
@@ -64,6 +77,7 @@ type IntegrationDetail = {
     apiVersions?: ApiVersion[]
     detailPage?: {
       widgetSpotId?: string
+      hiddenTabs?: IntegrationDetailBuiltInTab[]
     }
     credentials?: { fields: CredentialField[] }
   }
@@ -74,8 +88,12 @@ type IntegrationDetail = {
     reauthRequired: boolean
     lastHealthStatus: string | null
     lastHealthCheckedAt: string | null
+    lastHealthLatencyMs: number | null
+    enabledAt: string | null
   }
   hasCredentials: boolean
+  healthStatus: 'healthy' | 'degraded' | 'unhealthy' | 'unconfigured'
+  analytics: IntegrationLogAnalytics
 }
 
 type LogEntry = {
@@ -97,10 +115,11 @@ type IntegrationDetailPageProps = {
 }
 
 type HealthCheckResponse = {
-  status: 'healthy' | 'degraded' | 'unhealthy'
+  status: 'healthy' | 'degraded' | 'unhealthy' | 'unconfigured'
   message: string | null
   details: Record<string, unknown> | null
   checkedAt: string
+  latencyMs: number | null
 }
 
 const LOG_LEVEL_STYLES: Record<string, string> = {
@@ -113,12 +132,39 @@ const HEALTH_STATUS_STYLES: Record<string, string> = {
   healthy: 'bg-green-100 text-green-800',
   degraded: 'bg-yellow-100 text-yellow-800',
   unhealthy: 'bg-red-100 text-red-800',
+  unconfigured: 'bg-zinc-100 text-zinc-700',
 }
 
 const HEALTH_STATUS_ICONS: Record<string, React.ElementType> = {
   healthy: CheckCircle2,
   degraded: AlertTriangle,
   unhealthy: XCircle,
+  unconfigured: AlertTriangle,
+}
+
+function DetailLogSparkline({ counts, className }: { counts: number[]; className?: string }) {
+  const max = Math.max(1, ...counts)
+  const w = 120
+  const h = 36
+  const step = counts.length > 1 ? w / (counts.length - 1) : w
+  const points = counts.map((count, index) => {
+    const x = index * step
+    const y = h - (count / max) * (h - 4) - 2
+    return `${x},${y}`
+  }).join(' ')
+  return (
+    <svg width={w} height={h} className={className} aria-hidden>
+      <polyline
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+        strokeLinecap="round"
+        points={points}
+        className="text-muted-foreground/80"
+      />
+    </svg>
+  )
 }
 
 const CATEGORY_ICONS: Record<string, React.ElementType> = {
@@ -438,13 +484,6 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
       && detail?.integration.providerKey
       && detail.integration.providerKey.trim().length > 0,
   )
-  const customTabIds = React.useMemo(
-    () => [
-      ...(hasDataSyncScheduleTab ? ['data-sync-schedule'] : []),
-      ...injectedTabs.map((tab) => tab.id),
-    ],
-    [hasDataSyncScheduleTab, injectedTabs],
-  )
   const runMutationWithContext = React.useCallback(
     async <T,>({
       operation,
@@ -495,7 +534,14 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
         }, { fallback: null }),
       })
       if (call.ok) {
-        setDetail((prev) => prev ? { ...prev, state: { ...prev.state, isEnabled: enabled } } : prev)
+        setDetail((prev) => prev ? {
+          ...prev,
+          state: {
+            ...prev.state,
+            isEnabled: enabled,
+            enabledAt: enabled ? new Date().toISOString() : prev.state.enabledAt,
+          },
+        } : prev)
         flash(t('integrations.detail.stateUpdated'), 'success')
       } else {
         flash(t('integrations.detail.stateError'), 'error')
@@ -589,10 +635,12 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
         setLatestHealthResult(result)
         setDetail((prev) => prev ? {
           ...prev,
+          healthStatus: result.status,
           state: {
             ...prev.state,
-            lastHealthStatus: result.status,
-            lastHealthCheckedAt: result.checkedAt,
+            lastHealthStatus: result.status === 'unconfigured' ? prev.state.lastHealthStatus : result.status,
+            lastHealthCheckedAt: result.status === 'unconfigured' ? prev.state.lastHealthCheckedAt : result.checkedAt,
+            lastHealthLatencyMs: result.latencyMs ?? prev.state.lastHealthLatencyMs,
           },
         } : prev)
         void refreshLogs()
@@ -693,40 +741,32 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
     ? { ...healthDetailsSource, code: latestHealthLog.code }
     : healthDetailsSource
   const healthDetailEntries = Object.entries(healthDetails)
-  const healthStatusDescription = state?.lastHealthStatus
+  const resolvedIntegration = detail?.integration ?? null
+  const resolvedState = detail?.state ?? null
+  const displayHealthStatus =
+    latestHealthResult?.status ?? detail?.healthStatus ?? resolvedState?.lastHealthStatus ?? 'unconfigured'
+
+  const healthStatusDescription = displayHealthStatus && displayHealthStatus !== 'unconfigured'
     ? t(
-      `integrations.detail.health.meaning.${state.lastHealthStatus}`,
-      state.lastHealthStatus === 'healthy'
+      `integrations.detail.health.meaning.${displayHealthStatus}`,
+      displayHealthStatus === 'healthy'
         ? 'The provider responded successfully using the current credentials.'
-        : state.lastHealthStatus === 'degraded'
+        : displayHealthStatus === 'degraded'
           ? 'The provider responded, but reported warnings or limited functionality.'
           : integration?.id === 'gateway_stripe'
             ? 'Stripe rejected the last check. This usually means the secret key is invalid, missing required permissions, revoked, or Stripe was temporarily unavailable.'
             : 'The last check failed. This usually means invalid credentials, missing permissions, or a provider outage.',
     )
-    : null
+    : displayHealthStatus === 'unconfigured'
+      ? t(
+        'integrations.detail.health.meaning.unconfigured',
+        'Credentials or a health check are not configured, or the integration has not been probed yet.',
+      )
+      : null
 
-  React.useEffect(() => {
-    setActiveTab(resolveRequestedIntegrationDetailTab(searchParams?.get('tab'), hasVersions, customTabIds))
-  }, [customTabIds, hasVersions, searchParams])
-
-  const handleTabChange = React.useCallback((nextValue: string) => {
-    const currentIntegrationId = resolveCurrentIntegrationId()
-    const nextTab = resolveRequestedIntegrationDetailTab(nextValue, hasVersions, customTabIds)
-    setActiveTab(nextTab)
-    if (!currentIntegrationId) return
-    const basePath = `/backend/integrations/${encodeURIComponent(currentIntegrationId)}`
-    router.replace(nextTab === 'credentials' ? basePath : `${basePath}?tab=${encodeURIComponent(nextTab)}`)
-  }, [customTabIds, hasVersions, resolveCurrentIntegrationId, router])
-
-  if (isLoading) return <Page><PageBody><LoadingMessage label={t('integrations.detail.title')} /></PageBody></Page>
-  if (error || !detail) return <Page><PageBody><ErrorMessage label={error ?? t('integrations.detail.loadError')} /></PageBody></Page>
-
-  const resolvedIntegration = detail.integration
-  const resolvedState = detail.state
-  const CategoryIcon = resolvedIntegration.category ? CATEGORY_ICONS[resolvedIntegration.category] : null
-  const HealthStatusIcon = resolvedState.lastHealthStatus ? HEALTH_STATUS_ICONS[resolvedState.lastHealthStatus] : null
-  const prioritizedInjectedTabs = resolvedIntegration.id === 'sync_akeneo'
+  const CategoryIcon = resolvedIntegration?.category ? CATEGORY_ICONS[resolvedIntegration.category] : null
+  const HealthStatusIcon = HEALTH_STATUS_ICONS[displayHealthStatus] ?? null
+  const prioritizedInjectedTabs = resolvedIntegration?.id === 'sync_akeneo'
     ? [...injectedTabs].sort((left, right) => {
       const leftPriority = isAkeneoSettingsTab(left) ? 1 : 0
       const rightPriority = isAkeneoSettingsTab(right) ? 1 : 0
@@ -734,18 +774,51 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
       return 0
     })
     : injectedTabs
-  const leadingInjectedTab = resolvedIntegration.id === 'sync_akeneo'
+  const leadingInjectedTab = resolvedIntegration?.id === 'sync_akeneo'
     ? prioritizedInjectedTabs.find(isAkeneoSettingsTab) ?? null
     : null
   const trailingInjectedTabs = leadingInjectedTab
     ? prioritizedInjectedTabs.filter((tab) => tab.id !== leadingInjectedTab.id)
     : prioritizedInjectedTabs
-  const StateIcon = resolvedState.isEnabled ? CheckCircle2 : XCircle
-  const stateBadgeClass = resolvedState.isEnabled
+  const hiddenBuiltInTabs = new Set(resolvedIntegration?.detailPage?.hiddenTabs ?? [])
+  const showCredentialsTab = !hiddenBuiltInTabs.has('credentials')
+  const showVersionTab = hasVersions && !hiddenBuiltInTabs.has('version')
+  const showDataSyncScheduleTab = hasDataSyncScheduleTab && !hiddenBuiltInTabs.has('data-sync-schedule')
+  const showHealthTab = !hiddenBuiltInTabs.has('health')
+  const showLogsTab = !hiddenBuiltInTabs.has('logs')
+  const visibleTabIds = [
+    ...(showCredentialsTab ? ['credentials'] : []),
+    ...(leadingInjectedTab ? [leadingInjectedTab.id] : []),
+    ...(showVersionTab ? ['version'] : []),
+    ...(showDataSyncScheduleTab ? ['data-sync-schedule'] : []),
+    ...(showHealthTab ? ['health'] : []),
+    ...(showLogsTab ? ['logs'] : []),
+    ...trailingInjectedTabs.map((tab) => tab.id),
+  ] satisfies IntegrationDetailTab[]
+  const StateIcon = resolvedState?.isEnabled ? CheckCircle2 : XCircle
+  const stateBadgeClass = resolvedState?.isEnabled
     ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
     : 'border-zinc-500/30 bg-zinc-500/10 text-zinc-300'
 
-  const showCredentialActions = activeTab === 'credentials' && credentialFormFields.length > 0
+  const showCredentialActions = showCredentialsTab && activeTab === 'credentials' && credentialFormFields.length > 0
+
+  React.useEffect(() => {
+    setActiveTab(resolveRequestedIntegrationDetailTab(searchParams?.get('tab'), visibleTabIds))
+  }, [searchParams, visibleTabIds])
+
+  const handleTabChange = React.useCallback((nextValue: string) => {
+    const currentIntegrationId = resolveCurrentIntegrationId()
+    const nextTab = resolveRequestedIntegrationDetailTab(nextValue, visibleTabIds)
+    setActiveTab(nextTab)
+    if (!currentIntegrationId) return
+    const basePath = `/backend/integrations/${encodeURIComponent(currentIntegrationId)}`
+    router.replace(nextTab === 'credentials' ? basePath : `${basePath}?tab=${encodeURIComponent(nextTab)}`)
+  }, [resolveCurrentIntegrationId, router, visibleTabIds])
+
+  if (isLoading) return <Page><PageBody><LoadingMessage label={t('integrations.detail.title')} /></PageBody></Page>
+  if (error || !detail || !resolvedIntegration || !resolvedState) {
+    return <Page><PageBody><ErrorMessage label={error ?? t('integrations.detail.loadError')} /></PageBody></Page>
+  }
 
   return (
     <Page>
@@ -788,10 +861,34 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
           </div>
         </div>
 
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">{t('integrations.detail.analytics.title')}</CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+            <div className="space-y-1 text-sm text-muted-foreground">
+              <p>
+                {t('integrations.detail.analytics.totalEvents', { count: detail.analytics.totalCount })}
+              </p>
+              <p>
+                {t('integrations.detail.analytics.errorRate', {
+                  rate: `${Math.round(detail.analytics.errorRate * 1000) / 10}%`,
+                })}
+              </p>
+              <p>
+                {detail.analytics.lastActivityAt
+                  ? `${t('integrations.detail.analytics.lastActivity')}: ${new Date(detail.analytics.lastActivityAt).toLocaleString()}`
+                  : t('integrations.detail.analytics.never')}
+              </p>
+            </div>
+            <DetailLogSparkline counts={detail.analytics.dailyCounts} />
+          </CardContent>
+        </Card>
+
         <section className="rounded-lg border bg-card p-4">
           <div className="flex items-center justify-between gap-4">
             <div className="space-y-2">
-              <p className="text-[11px] uppercase tracking-wide text-muted-foreground">
+              <p className="text-overline uppercase tracking-wide text-muted-foreground">
                 {t('integrations.detail.state.label', 'State')}
               </p>
               <Badge variant="outline" className={cn('gap-1.5 rounded-full px-3 py-1 text-xs font-medium', stateBadgeClass)}>
@@ -854,15 +951,17 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
 
         <Tabs value={activeTab} onValueChange={handleTabChange} className="space-y-5">
           <TabsList className="h-auto w-full justify-start overflow-x-auto rounded-none border-b border-border bg-transparent p-0">
-            <TabsTrigger
-              value="credentials"
-              className="mr-8 h-auto rounded-none border-b-2 border-transparent bg-transparent px-0 py-2.5 text-sm font-medium text-muted-foreground shadow-none transition-colors hover:bg-transparent hover:text-foreground aria-selected:border-foreground aria-selected:bg-transparent aria-selected:text-foreground aria-selected:shadow-none last:mr-0"
-            >
-              <span className="inline-flex items-center gap-2">
-                <Key className="h-4 w-4" />
-                <span>{t('integrations.detail.tabs.credentials')}</span>
-              </span>
-            </TabsTrigger>
+            {showCredentialsTab ? (
+              <TabsTrigger
+                value="credentials"
+                className="mr-8 h-auto rounded-none border-b-2 border-transparent bg-transparent px-0 py-2.5 text-sm font-medium text-muted-foreground shadow-none transition-colors hover:bg-transparent hover:text-foreground aria-selected:border-foreground aria-selected:bg-transparent aria-selected:text-foreground aria-selected:shadow-none last:mr-0"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Key className="h-4 w-4" />
+                  <span>{t('integrations.detail.tabs.credentials')}</span>
+                </span>
+              </TabsTrigger>
+            ) : null}
             {leadingInjectedTab ? (
               <TabsTrigger
                 value={leadingInjectedTab.id}
@@ -874,7 +973,7 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
                 </span>
               </TabsTrigger>
             ) : null}
-            {hasVersions ? (
+            {showVersionTab ? (
               <TabsTrigger
                 value="version"
                 className="mr-8 h-auto rounded-none border-b-2 border-transparent bg-transparent px-0 py-2.5 text-sm font-medium text-muted-foreground shadow-none transition-colors hover:bg-transparent hover:text-foreground aria-selected:border-foreground aria-selected:bg-transparent aria-selected:text-foreground aria-selected:shadow-none last:mr-0"
@@ -885,7 +984,7 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
                 </span>
               </TabsTrigger>
             ) : null}
-            {hasDataSyncScheduleTab ? (
+            {showDataSyncScheduleTab ? (
               <TabsTrigger
                 value="data-sync-schedule"
                 className="mr-8 h-auto rounded-none border-b-2 border-transparent bg-transparent px-0 py-2.5 text-sm font-medium text-muted-foreground shadow-none transition-colors hover:bg-transparent hover:text-foreground aria-selected:border-foreground aria-selected:bg-transparent aria-selected:text-foreground aria-selected:shadow-none last:mr-0"
@@ -896,24 +995,28 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
                 </span>
               </TabsTrigger>
             ) : null}
-            <TabsTrigger
-              value="health"
-              className="mr-8 h-auto rounded-none border-b-2 border-transparent bg-transparent px-0 py-2.5 text-sm font-medium text-muted-foreground shadow-none transition-colors hover:bg-transparent hover:text-foreground aria-selected:border-foreground aria-selected:bg-transparent aria-selected:text-foreground aria-selected:shadow-none last:mr-0"
-            >
-              <span className="inline-flex items-center gap-2">
-                <Activity className="h-4 w-4" />
-                <span>{t('integrations.detail.tabs.health')}</span>
-              </span>
-            </TabsTrigger>
-            <TabsTrigger
-              value="logs"
-              className="mr-8 h-auto rounded-none border-b-2 border-transparent bg-transparent px-0 py-2.5 text-sm font-medium text-muted-foreground shadow-none transition-colors hover:bg-transparent hover:text-foreground aria-selected:border-foreground aria-selected:bg-transparent aria-selected:text-foreground aria-selected:shadow-none last:mr-0"
-            >
-              <span className="inline-flex items-center gap-2">
-                <FileText className="h-4 w-4" />
-                <span>{t('integrations.detail.tabs.logs')}</span>
-              </span>
-            </TabsTrigger>
+            {showHealthTab ? (
+              <TabsTrigger
+                value="health"
+                className="mr-8 h-auto rounded-none border-b-2 border-transparent bg-transparent px-0 py-2.5 text-sm font-medium text-muted-foreground shadow-none transition-colors hover:bg-transparent hover:text-foreground aria-selected:border-foreground aria-selected:bg-transparent aria-selected:text-foreground aria-selected:shadow-none last:mr-0"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Activity className="h-4 w-4" />
+                  <span>{t('integrations.detail.tabs.health')}</span>
+                </span>
+              </TabsTrigger>
+            ) : null}
+            {showLogsTab ? (
+              <TabsTrigger
+                value="logs"
+                className="mr-8 h-auto rounded-none border-b-2 border-transparent bg-transparent px-0 py-2.5 text-sm font-medium text-muted-foreground shadow-none transition-colors hover:bg-transparent hover:text-foreground aria-selected:border-foreground aria-selected:bg-transparent aria-selected:text-foreground aria-selected:shadow-none last:mr-0"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <FileText className="h-4 w-4" />
+                  <span>{t('integrations.detail.tabs.logs')}</span>
+                </span>
+              </TabsTrigger>
+            ) : null}
             {trailingInjectedTabs.map((tab) => (
               <TabsTrigger
                 key={tab.id}
@@ -928,34 +1031,36 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
             ))}
           </TabsList>
 
-          <TabsContent value="credentials" className="mt-0">
-            <section className="space-y-4 rounded-lg border bg-card p-6">
-              {detail.bundle ? (
-                <div className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-800">
-                  {t('integrations.detail.credentials.bundleShared', { bundle: detail.bundle.title })}
-                </div>
-              ) : null}
-              {credentialFormFields.length === 0 ? (
-                <p className="text-sm text-muted-foreground">
-                  {t('integrations.detail.credentials.notConfigured')}
-                </p>
-              ) : (
-                <CrudForm<Record<string, unknown>>
-                  key={`${resolvedIntegration.id}:${credentialsFormKey}`}
-                  formId={credentialsFormId}
-                  entityId="integrations.integration"
-                  schema={credentialSchema}
-                  fields={credentialFormFields}
-                  initialValues={credValues}
-                  onSubmit={handleSaveCredentials}
-                  embedded
-                  hideFooterActions
-                />
-              )}
-            </section>
-          </TabsContent>
+          {showCredentialsTab ? (
+            <TabsContent value="credentials" className="mt-0">
+              <section className="space-y-4 rounded-lg border bg-card p-6">
+                {detail.bundle ? (
+                  <div className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-800">
+                    {t('integrations.detail.credentials.bundleShared', { bundle: detail.bundle.title })}
+                  </div>
+                ) : null}
+                {credentialFormFields.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    {t('integrations.detail.credentials.notConfigured')}
+                  </p>
+                ) : (
+                  <CrudForm<Record<string, unknown>>
+                    key={`${resolvedIntegration.id}:${credentialsFormKey}`}
+                    formId={credentialsFormId}
+                    entityId="integrations.integration"
+                    schema={credentialSchema}
+                    fields={credentialFormFields}
+                    initialValues={credValues}
+                    onSubmit={handleSaveCredentials}
+                    embedded
+                    hideFooterActions
+                  />
+                )}
+              </section>
+            </TabsContent>
+          ) : null}
 
-          {hasVersions ? (
+          {showVersionTab ? (
             <TabsContent value="version" className="mt-0 space-y-4">
               <Card>
                 <CardHeader>
@@ -994,7 +1099,7 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
             </TabsContent>
           ) : null}
 
-          {hasDataSyncScheduleTab ? (
+          {showDataSyncScheduleTab ? (
             <TabsContent value="data-sync-schedule" className="mt-0">
               <IntegrationScheduleTab
                 integrationId={resolvedIntegration.id}
@@ -1004,78 +1109,81 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
             </TabsContent>
           ) : null}
 
-          <TabsContent value="health" className="mt-0 space-y-4">
-            <Card className="gap-4 py-4">
-              <CardHeader className="px-5">
-                <div className="flex items-center justify-between">
-                  <CardTitle>{t('integrations.detail.health.title')}</CardTitle>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void handleHealthCheck()}
-                    disabled={isCheckingHealth}
-                  >
-                    {isCheckingHealth ? <Spinner className="mr-2 h-4 w-4" /> : <Zap className="mr-2 h-4 w-4" />}
-                    {isCheckingHealth ? t('integrations.detail.health.checking') : t('integrations.detail.health.check')}
-                  </Button>
-                </div>
-              </CardHeader>
-              <CardContent className="space-y-3 px-5">
-                <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-muted/20 px-4 py-3">
-                  {resolvedState.lastHealthStatus ? (
-                    <Badge className={`gap-1.5 ${HEALTH_STATUS_STYLES[resolvedState.lastHealthStatus] ?? ''}`}>
-                      {HealthStatusIcon ? <HealthStatusIcon className="h-3.5 w-3.5" /> : null}
-                      {t(`integrations.detail.health.${resolvedState.lastHealthStatus}`)}
-                    </Badge>
-                  ) : (
-                    <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                      <AlertTriangle className="h-4 w-4" />
-                      <span>{t('integrations.detail.health.unknown')}</span>
-                    </div>
-                  )}
-                  {healthStatusDescription ? (
-                    <p className="min-w-0 flex-1 text-sm text-muted-foreground">{healthStatusDescription}</p>
-                  ) : null}
-                  <p className="text-xs text-muted-foreground md:ml-auto">
-                    {resolvedState.lastHealthCheckedAt
-                      ? t('integrations.detail.health.lastChecked', { date: new Date(resolvedState.lastHealthCheckedAt).toLocaleString() })
-                      : t('integrations.detail.health.neverChecked')
-                    }
-                  </p>
-                </div>
-                {healthMessage || healthDetailEntries.length > 0 ? (
-                  <div className={`grid gap-3 ${healthMessage && healthDetailEntries.length > 0 ? 'xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]' : ''}`}>
-                    {healthMessage ? (
-                      <div className="rounded-lg border px-4 py-3">
-                        <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
-                          {t('integrations.detail.health.lastResult', 'Last result')}
-                        </p>
-                        <p className="mt-1.5 text-sm">{healthMessage}</p>
-                      </div>
-                    ) : null}
-                    {healthDetailEntries.length > 0 ? (
-                      <div className="rounded-lg border px-4 py-3">
-                        <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
-                          {t('integrations.detail.health.details', 'Details')}
-                        </p>
-                        <dl className="mt-2 grid gap-x-6 gap-y-2 sm:grid-cols-2">
-                          {healthDetailEntries.map(([key, value]) => (
-                            <div key={key}>
-                              <dt className="text-xs font-medium text-muted-foreground">{formatLogDetailLabel(key)}</dt>
-                              <dd className="mt-0.5 text-sm">{formatHealthValue(value)}</dd>
-                            </div>
-                          ))}
-                        </dl>
-                      </div>
-                    ) : null}
+          {showHealthTab ? (
+            <TabsContent value="health" className="mt-0 space-y-4">
+              <Card className="gap-4 py-4">
+                <CardHeader className="px-5">
+                  <div className="flex items-center justify-between">
+                    <CardTitle>{t('integrations.detail.health.title')}</CardTitle>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void handleHealthCheck()}
+                      disabled={isCheckingHealth}
+                    >
+                      {isCheckingHealth ? <Spinner className="mr-2 h-4 w-4" /> : <Zap className="mr-2 h-4 w-4" />}
+                      {isCheckingHealth ? t('integrations.detail.health.checking') : t('integrations.detail.health.check')}
+                    </Button>
                   </div>
-                ) : null}
-              </CardContent>
-            </Card>
-          </TabsContent>
+                </CardHeader>
+                <CardContent className="space-y-3 px-5">
+                  <div className="flex flex-wrap items-center gap-3 rounded-lg border bg-muted/20 px-4 py-3">
+                    {displayHealthStatus ? (
+                      <Badge className={`gap-1.5 ${HEALTH_STATUS_STYLES[displayHealthStatus] ?? ''}`}>
+                        {HealthStatusIcon ? <HealthStatusIcon className="h-3.5 w-3.5" /> : null}
+                        {t(`integrations.detail.health.${displayHealthStatus}`)}
+                      </Badge>
+                    ) : (
+                      <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                        <AlertTriangle className="h-4 w-4" />
+                        <span>{t('integrations.detail.health.unknown')}</span>
+                      </div>
+                    )}
+                    {healthStatusDescription ? (
+                      <p className="min-w-0 flex-1 text-sm text-muted-foreground">{healthStatusDescription}</p>
+                    ) : null}
+                    <p className="text-xs text-muted-foreground md:ml-auto">
+                      {resolvedState.lastHealthCheckedAt
+                        ? t('integrations.detail.health.lastChecked', { date: new Date(resolvedState.lastHealthCheckedAt).toLocaleString() })
+                        : t('integrations.detail.health.neverChecked')
+                      }
+                    </p>
+                  </div>
+                  {healthMessage || healthDetailEntries.length > 0 ? (
+                    <div className={`grid gap-3 ${healthMessage && healthDetailEntries.length > 0 ? 'xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]' : ''}`}>
+                      {healthMessage ? (
+                        <div className="rounded-lg border px-4 py-3">
+                          <p className="text-overline font-medium uppercase tracking-widest text-muted-foreground">
+                            {t('integrations.detail.health.lastResult', 'Last result')}
+                          </p>
+                          <p className="mt-1.5 text-sm">{healthMessage}</p>
+                        </div>
+                      ) : null}
+                      {healthDetailEntries.length > 0 ? (
+                        <div className="rounded-lg border px-4 py-3">
+                          <p className="text-overline font-medium uppercase tracking-widest text-muted-foreground">
+                            {t('integrations.detail.health.details', 'Details')}
+                          </p>
+                          <dl className="mt-2 grid gap-x-6 gap-y-2 sm:grid-cols-2">
+                            {healthDetailEntries.map(([key, value]) => (
+                              <div key={key}>
+                                <dt className="text-xs font-medium text-muted-foreground">{formatLogDetailLabel(key)}</dt>
+                                <dd className="mt-0.5 text-sm">{formatHealthValue(value)}</dd>
+                              </div>
+                            ))}
+                          </dl>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </CardContent>
+              </Card>
+            </TabsContent>
+          ) : null}
 
-          <TabsContent value="logs" className="mt-0 space-y-4">
+          {showLogsTab ? (
+            <TabsContent value="logs" className="mt-0 space-y-4">
             <div className="flex items-center gap-3">
               <div className="relative inline-flex">
                 <select
@@ -1143,7 +1251,7 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
                             </td>
                           </tr>
                           {isExpanded ? (
-                            <tr className="border-b bg-muted/20 last:border-0">
+                            <tr className="border-b bg-muted/30 last:border-0">
                               <td colSpan={3} className="px-4 py-4">
                                 <div className="space-y-4 rounded-lg border bg-card p-4">
                                   <div className="grid gap-4 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,0.9fr)]">
@@ -1159,7 +1267,7 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
                                           <dl className="grid gap-3 sm:grid-cols-2">
                                             {metadataEntries.map(([label, value]) => (
                                               <div key={label} className="rounded-md border bg-muted/30 px-3 py-2">
-                                                <dt className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                                                <dt className="text-overline font-medium uppercase tracking-wide text-muted-foreground">
                                                   {label}
                                                 </dt>
                                                 <dd className="mt-1 break-all text-sm">{value}</dd>
@@ -1177,7 +1285,7 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
                                           <dl className="grid gap-3 sm:grid-cols-2">
                                             {inlineEntries.map(([key, value]) => (
                                               <div key={key} className="rounded-md border bg-muted/30 px-3 py-2">
-                                                <dt className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                                                <dt className="text-overline font-medium uppercase tracking-wide text-muted-foreground">
                                                   {formatLogDetailLabel(key)}
                                                 </dt>
                                                 <dd className="mt-1 break-words text-sm">
@@ -1232,7 +1340,8 @@ export default function IntegrationDetailPage({ params }: IntegrationDetailPageP
                 </table>
               </div>
             )}
-          </TabsContent>
+            </TabsContent>
+          ) : null}
 
           {injectedTabs.map((tab) => (
             <TabsContent key={tab.id} value={tab.id} className="mt-0 space-y-4">

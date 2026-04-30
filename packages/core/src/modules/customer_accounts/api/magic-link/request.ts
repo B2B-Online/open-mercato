@@ -11,15 +11,17 @@ import {
   customerMagicLinkRateLimitConfig,
   customerMagicLinkIpRateLimitConfig,
 } from '@open-mercato/core/modules/customer_accounts/lib/rateLimiter'
+import { readNormalizedEmailFromJsonRequest } from '@open-mercato/core/modules/customer_accounts/lib/rateLimitIdentifier'
 
-export const metadata: { path?: string } = {}
+export const metadata: { path?: string; requireAuth?: boolean } = { requireAuth: false }
 
 export async function POST(req: Request) {
+  const rateLimitEmail = await readNormalizedEmailFromJsonRequest(req)
   const { error: rateLimitError } = await checkAuthRateLimit({
     req,
     ipConfig: customerMagicLinkIpRateLimitConfig,
     compoundConfig: customerMagicLinkRateLimitConfig,
-    compoundIdentifier: '',
+    compoundIdentifier: rateLimitEmail,
   })
   if (rateLimitError) return rateLimitError
 
@@ -46,15 +48,14 @@ export async function POST(req: Request) {
 
   const user = await customerUserService.findByEmail(email, tenantId)
   if (user) {
-    const token = await customerTokenService.createMagicLink(user.id, tenantId)
-    // Token would be sent via email; emit event for subscribers
+    await customerTokenService.createMagicLink(user.id, tenantId)
+    // Token is stored in DB; email delivery should be handled by a direct service call,
+    // NOT via the event bus — raw tokens must never travel through events.
     void import('@open-mercato/core/modules/customer_accounts/events').then(({ emitCustomerAccountsEvent }) =>
-      emitCustomerAccountsEvent('customer_accounts.login.success', {
-        id: user.id,
-        email: user.email,
+      emitCustomerAccountsEvent('customer_accounts.magic_link.requested', {
+        userId: user.id,
         tenantId,
         organizationId: user.organizationId,
-        magicLinkToken: token,
       })
     ).catch(() => undefined)
   }

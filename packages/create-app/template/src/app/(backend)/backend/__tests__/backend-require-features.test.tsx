@@ -3,8 +3,10 @@
  */
 import React from 'react'
 import type { RbacService } from '@open-mercato/core/modules/auth/services/rbacService'
-// Avoid loading the full generated modules (which pull example modules and DSL)
-jest.mock('@/generated/modules.generated', () => ({ modules: [] }))
+
+jest.mock('@/.mercato/generated/backend-routes.generated', () => ({
+  backendRoutes: [],
+}))
 
 import BackendCatchAll from '@/app/(backend)/backend/[...slug]/page'
 
@@ -26,16 +28,46 @@ jest.mock('next/headers', () => ({
 
 // Mock registry to return a match with requireFeatures
 jest.mock('@open-mercato/shared/modules/registry', () => ({
-  findBackendMatch: jest.fn(() => ({
+  findRouteManifestMatch: jest.fn(() => ({
     route: {
       requireAuth: true,
       requireRoles: [],
       requireFeatures: ['entities.records.view'],
       title: 'Test',
+      load: async () => () => React.createElement('div', null, 'OK'),
       Component: () => React.createElement('div', null, 'OK'),
     },
     params: {},
   })),
+}))
+
+jest.mock('@/.mercato/generated/backend-middleware.generated', () => ({
+  backendMiddlewareEntries: [
+    {
+      moduleId: 'security',
+      middleware: [
+        {
+          id: 'security.backend.mfa-enforcement',
+          mode: 'backend',
+          target: '/backend*',
+          run: async (context: { auth: { sub?: string }; ensureContainer: () => Promise<{ resolve: (key: string) => unknown }> }) => {
+            if (!context.auth?.sub) return { action: 'continue' as const }
+            const container = await context.ensureContainer()
+            const service = container.resolve('mfaEnforcementService') as {
+              checkUserCompliance: (userId: string) => Promise<{ compliant: boolean; enforced: boolean }>
+            } | null
+            if (!service) return { action: 'continue' as const }
+            const compliance = await service.checkUserCompliance(context.auth.sub)
+            if (!compliance.enforced || compliance.compliant) return { action: 'continue' as const }
+            return {
+              action: 'redirect' as const,
+              location: '/backend/profile/security/mfa?redirect=%2Fbackend%2Fentities%2Frecords&reason=mfa_enrollment_required',
+            }
+          },
+        },
+      ],
+    },
+  ],
 }))
 
 // Mock auth cookie reader
@@ -50,9 +82,16 @@ const mockRbac = {
     Parameters<RbacService['userHasAllFeatures']>
   >()
 }
+const mockMfaEnforcement = {
+  checkUserCompliance: jest.fn<Promise<{ compliant: boolean; enforced: boolean; deadline?: Date }>, [string]>(),
+}
 jest.mock('@open-mercato/shared/lib/di/container', () => ({
   createRequestContainer: async () => ({
-    resolve: (key: string) => (key === 'rbacService' ? mockRbac : null),
+    resolve: (key: string) => {
+      if (key === 'rbacService') return mockRbac
+      if (key === 'mfaEnforcementService') return mockMfaEnforcement
+      return null
+    },
   }),
 }))
 
@@ -89,6 +128,7 @@ describe('Backend requireFeatures guard', () => {
   beforeEach(() => {
     jest.clearAllMocks()
     mockRbac.userHasAllFeatures.mockResolvedValue(true)
+    mockMfaEnforcement.checkUserCompliance.mockResolvedValue({ compliant: true, enforced: false })
     cookieStore.get.mockReset()
     cookieStore.get.mockReturnValue(undefined)
     cookiesMock.mockClear()
@@ -121,14 +161,15 @@ describe('Backend requireFeatures guard', () => {
 
   it('renders access denied when user lacks required roles', async () => {
     await setAuthMock({ sub: 'u1', tenantId: 't1', orgId: 'o1', roles: ['employee'] })
-    const { findBackendMatch } = await import('@open-mercato/shared/modules/registry')
-    const mocked = findBackendMatch as jest.MockedFunction<typeof findBackendMatch>
+    const { findRouteManifestMatch } = await import('@open-mercato/shared/modules/registry')
+    const mocked = findRouteManifestMatch as jest.MockedFunction<typeof findRouteManifestMatch>
     mocked.mockReturnValueOnce({
       route: {
         requireAuth: true,
         requireRoles: ['admin'],
         requireFeatures: [],
         title: 'Admin Only',
+        load: async () => () => React.createElement('div', null, 'Admin'),
         Component: () => React.createElement('div', null, 'Admin'),
       },
       params: {},
@@ -137,5 +178,14 @@ describe('Backend requireFeatures guard', () => {
     const el = await BackendCatchAll({ params: Promise.resolve({ slug: ['admin', 'page'] }) })
     expect(el).toBeTruthy()
     expect(redirect).not.toHaveBeenCalled()
+  })
+
+  it('redirects to MFA enrollment page when enforcement is active and user is not compliant', async () => {
+    await setAuthMock({ sub: 'u1', tenantId: 't1', orgId: 'o1', roles: [] })
+    mockMfaEnforcement.checkUserCompliance.mockResolvedValueOnce({ compliant: false, enforced: true })
+
+    await expect(
+      BackendCatchAll({ params: Promise.resolve({ slug: ['entities', 'records'] }) }),
+    ).rejects.toThrow(/REDIRECT \/backend\/profile\/security\/mfa\?/)
   })
 })

@@ -1,6 +1,8 @@
 "use client"
 import * as React from 'react'
 import { Button } from '../primitives/button'
+import { Checkbox } from '../primitives/checkbox'
+import { ComboboxInput } from './inputs/ComboboxInput'
 import { TagsInput, type TagsInputOption } from './inputs/TagsInput'
 import { useT } from '@open-mercato/shared/lib/i18n/context'
 
@@ -9,9 +11,9 @@ export type FilterOption = { value: string; label: string; description?: string 
 export type FilterDef = {
   id: string
   label: string
-  type: 'text' | 'select' | 'checkbox' | 'dateRange' | 'tags'
+  type: 'text' | 'select' | 'checkbox' | 'dateRange' | 'tags' | 'combobox'
   options?: FilterOption[]
-  // Optional async loader for options (used by select/tags)
+  // Optional async loader for options (used by select/tags/combobox)
   loadOptions?: (query?: string) => Promise<FilterOption[]>
   multiple?: boolean
   placeholder?: string
@@ -168,11 +170,29 @@ export function FilterOverlay({
     return map
   }, [stableFilters])
 
+  const comboboxLoaders = React.useMemo(() => {
+    const map = new Map<string, (q?: string) => Promise<FilterOption[]>>()
+    for (const f of stableFilters) {
+      if (f.type === 'combobox' && typeof f.loadOptions === 'function') {
+        map.set(f.id, async (query?: string) => {
+          try {
+            const opts = await f.loadOptions?.(query)
+            setDynamicOptions((prev) => ({ ...prev, [f.id]: opts ?? [] }))
+            return opts ?? []
+          } catch {
+            return []
+          }
+        })
+      }
+    }
+    return map
+  }, [stableFilters])
+
   return (
     <>
       {open && (
-        <div className="fixed inset-0 z-50">
-          <div className="absolute inset-0 bg-black/30" onClick={() => onOpenChange(false)} role="presentation" />
+        <div className="fixed inset-0 z-modal">
+          <div className="absolute inset-0 bg-black/20" onClick={() => onOpenChange(false)} role="presentation" />
           <div className="absolute left-0 top-0 h-full w-full sm:w-[380px] bg-background shadow-xl border-r flex flex-col">
             <div className="flex items-center justify-between p-4 border-b">
               <h2 className="text-base font-semibold">{defaultTitle}</h2>
@@ -230,15 +250,14 @@ export function FilterOverlay({
                             const arr: string[] = Array.isArray(values[f.id]) ? values[f.id] : []
                             const checked = arr.includes(opt.value)
                             return (
-                              <label key={opt.value} className="inline-flex items-center gap-2">
-                                <input
-                                  type="checkbox"
+                              <label key={opt.value} className="inline-flex items-center gap-2 cursor-pointer">
+                                <Checkbox
                                   checked={checked}
-                                  onChange={(e) => {
-                                    const next = new Set(arr)
-                                    if (e.target.checked) next.add(opt.value)
-                                    else next.delete(opt.value)
-                                    setValue(f.id, Array.from(next))
+                                  onCheckedChange={(next) => {
+                                    const set = new Set(arr)
+                                    if (next === true) set.add(opt.value)
+                                    else set.delete(opt.value)
+                                    setValue(f.id, Array.from(set))
                                   }}
                                 />
                                 <span className="text-sm">{opt.label}</span>
@@ -260,6 +279,47 @@ export function FilterOverlay({
                       )}
                     </div>
                   )}
+                  {f.type === 'combobox' && (() => {
+                    const staticOptions = f.options || []
+                    const dynamic = dynamicOptions[f.id] || []
+                    const optionMap = new Map<string, FilterOption>()
+                    staticOptions.forEach((opt) => optionMap.set(opt.value, opt))
+                    dynamic.forEach((opt) => optionMap.set(opt.value, opt))
+                    const currentValue = typeof values[f.id] === 'string' ? values[f.id] : ''
+                    const suggestions = Array.from(optionMap.values()).map((opt) => ({
+                      value: opt.value,
+                      label: opt.label,
+                      description: opt.description ?? null,
+                    }))
+                    const loadSuggestions = comboboxLoaders.get(f.id)
+                    return (
+                      <div className="flex items-start gap-2">
+                        <div className="min-w-0 flex-1">
+                          <ComboboxInput
+                            value={currentValue}
+                            onChange={(next) => setValue(f.id, next.trim().length ? next : undefined)}
+                            suggestions={suggestions}
+                            loadSuggestions={loadSuggestions}
+                            resolveLabel={(value) => f.formatValue?.(value) ?? optionMap.get(value)?.label ?? value}
+                            resolveDescription={(value) => optionMap.get(value)?.description ?? null}
+                            placeholder={f.placeholder}
+                            allowCustomValues={false}
+                          />
+                        </div>
+                        {currentValue ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="shrink-0"
+                            onClick={() => setValue(f.id, undefined)}
+                          >
+                            {t('ui.filters.actions.clear', 'Clear')}
+                          </Button>
+                        ) : null}
+                      </div>
+                    )
+                  })()}
                   {f.type === 'tags' && (() => {
                     const arr: string[] = Array.isArray(values[f.id]) ? values[f.id] : []
                     const staticOptions = f.options || []

@@ -41,6 +41,8 @@ Features are string-based permissions: `<module>.<action>` (e.g., `users.view`, 
 - Features are assigned to roles and users through ACLs
 - Pages/APIs use `requireFeatures` in metadata for access control
 - Server-side check: `rbacService.userHasAllFeatures(userId, features, { tenantId, organizationId })`
+- Wildcards are first-class ACL grants: `module.*` and `*` must satisfy matching concrete features in every runtime check, not only in page/API guards.
+- When code inspects raw granted feature arrays instead of calling `rbacService`, MUST use shared helpers such as `matchFeature` / `hasFeature` / `hasAllFeatures` rather than `includes(...)`.
 
 ### Special Flags
 
@@ -86,6 +88,7 @@ When adding features to any module:
 1. Declare in `acl.ts`: `export const features = ['module.view', 'module.edit', ...]`
 2. Add to `setup.ts` `defaultRoleFeatures` so roles are seeded during tenant creation
 3. Guard pages/APIs with `requireFeatures` in metadata
+4. For tenants that already exist (production, staging, demo), run `yarn mercato auth sync-role-acls --tenant <id>` after deploying — this re-applies `defaultRoleFeatures` idempotently so the new features land in existing `RoleAcl` rows. `setupTenantAndPrimaryUser` only runs during the initial tenant bootstrap.
 
 ```typescript
 // acl.ts
@@ -99,3 +102,5 @@ export const setup: ModuleSetupConfig = {
   },
 }
 ```
+
+When exposing helper endpoints such as `/api/auth/feature-check`, keep wildcard handling normalized for callers. If a consumer bypasses the endpoint and reads raw ACL grants directly, it must apply wildcard-aware matching itself.

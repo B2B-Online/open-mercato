@@ -7,7 +7,7 @@ import { CustomerTokenService } from '@open-mercato/core/modules/customer_accoun
 import { CustomerUser } from '@open-mercato/core/modules/customer_accounts/data/entities'
 import { emitCustomerAccountsEvent } from '@open-mercato/core/modules/customer_accounts/events'
 
-export const metadata: { path?: string } = {}
+export const metadata: { path?: string; requireAuth?: boolean } = { requireAuth: false }
 
 export async function POST(req: Request) {
   let body: unknown
@@ -31,10 +31,11 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: 'Invalid or expired token' }, { status: 400 })
   }
 
-  await em.nativeUpdate(CustomerUser, { id: result.userId }, { emailVerifiedAt: new Date() })
+  await em.nativeUpdate(CustomerUser, { id: result.userId, tenantId: result.tenantId }, { emailVerifiedAt: new Date() })
 
   void emitCustomerAccountsEvent('customer_accounts.email.verified', {
     userId: result.userId,
+    tenantId: result.tenantId,
   }).catch(() => undefined)
 
   return NextResponse.json({ ok: true })
