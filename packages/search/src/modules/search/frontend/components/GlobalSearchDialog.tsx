@@ -56,9 +56,10 @@ import {
 import { isAllOrganizationsSelection } from '@open-mercato/core/modules/directory/constants'
 import { parseSelectedOrganizationCookie } from '@open-mercato/core/modules/directory/utils/scopeCookies'
 import { ForbiddenError } from '@open-mercato/ui/backend/utils/api'
+import { resolveSearchMinTokenLength } from '@open-mercato/shared/lib/search/config'
 import { fetchGlobalSearchResults } from '../utils'
 
-const MIN_QUERY_LENGTH = 2
+const MIN_QUERY_LENGTH = resolveSearchMinTokenLength()
 
 /** Default strategies used when none are configured */
 const DEFAULT_STRATEGIES: SearchStrategyId[] = ['fulltext', 'vector', 'tokens']
@@ -333,8 +334,14 @@ export function GlobalSearchDialog({
 
   return (
     <>
-      <Button type="button" variant="ghost" size="sm" onClick={() => setOpen(true)} className="hidden sm:inline-flex items-center gap-2">
-        <Search className="h-4 w-4" />
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        onClick={() => setOpen(true)}
+        className="hidden sm:inline-flex items-center gap-2 text-foreground"
+      >
+        <Search className="h-4 w-4 text-foreground" />
         <span>{t('search.dialog.actions.search')}</span>
         <span className="ml-2 rounded border px-1 text-xs text-muted-foreground">⌘K</span>
       </Button>
@@ -346,7 +353,7 @@ export function GlobalSearchDialog({
         onClick={() => setOpen(true)}
         aria-label={t('search.dialog.actions.openGlobalSearch')}
       >
-        <Search className="h-4 w-4" />
+        <Search className="h-4 w-4 text-foreground" />
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-w-xl p-0" aria-describedby="global-search-description">
@@ -387,7 +394,7 @@ export function GlobalSearchDialog({
             {results.length === 0 && !loading && !error ? (
               <div className="px-4 py-6 text-sm text-muted-foreground">
                 {query.trim().length < MIN_QUERY_LENGTH
-                  ? t('search.dialog.empty.hint')
+                  ? t('search.dialog.empty.hint', { count: MIN_QUERY_LENGTH })
                   : t('search.dialog.empty.none')}
               </div>
             ) : null}
